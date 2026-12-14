@@ -334,6 +334,12 @@ rounds:
 		}
 		progressed := false
 		err := r.onMLX(ctx, func() error {
+			// Health checks answer from the reading each round leaves behind
+			// instead of queueing behind this one. Tests run without a cache.
+			if status := r.statusMemory; status != nil {
+				status.roundStarted()
+				defer func() { status.roundFinished(uint64(mlx.ActiveMemory() + mlx.CacheMemory())) }()
+			}
 			measure := false
 			var before, peak int
 			mlx.Scoped(func() {

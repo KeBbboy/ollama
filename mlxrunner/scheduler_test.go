@@ -8,12 +8,15 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
+	"github.com/ollama/ollama/mlx/mlxthread"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
@@ -738,6 +741,103 @@ func TestBatchSchedulerShutdownWithBlockedReaders(t *testing.T) {
 				t.Fatal("shutdown left response channel open", i)
 			}
 		}
+	}
+}
+
+// heldForwardModel parks its first forward so a test can look at the scheduler
+// in the middle of a round.
+type heldForwardModel struct {
+	schedulingModel
+	hold, free       sync.Once
+	entered, release chan struct{}
+}
+
+func (m *heldForwardModel) Forward(b *batch.Batch, cs []cache.Layer) (*mlx.Array, *mlx.Array) {
+	m.hold.Do(func() {
+		close(m.entered)
+		<-m.release
+	})
+	return m.schedulingModel.Forward(b, cs)
+}
+
+func (m *heldForwardModel) resume() { m.free.Do(func() { close(m.release) }) }
+
+func TestBatchSchedulerRecordsStatusMemory(t *testing.T) {
+	worker := mlxtest.Worker(t)
+	var refreshes atomic.Int32
+	status := newStatusMemoryCache(context.Background(), 7, time.Now().Add(-time.Minute), statusMemoryRefreshWait, func() (uint64, error) {
+		refreshes.Add(1)
+		return 0, errors.New("the scheduler's reading should have answered")
+	})
+	m := &heldForwardModel{entered: make(chan struct{}), release: make(chan struct{})}
+	r := &Runner{parallel: 1, Requests: make(chan queuedRequest), mlxThread: worker, statusMemory: status}
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		tok := newTestTokenizer(t, []int32{7})
+		m.fakeMTPModel = fakeMTPModel{tok: tok}
+		r.Model = m
+		r.Tokenizer = tok
+		r.Sampler = sample.New(4096)
+	})
+	defer func() {
+		_ = worker.Do(context.Background(), func() error { r.Sampler.Free(); return nil })
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- r.runBatchRequests(ctx, ctx.Done()) }()
+	defer m.resume() // a failed check must not leave the worker parked
+
+	req := request{Ctx: context.Background(), Tokens: []int32{1}, Responses: make(chan CompletionResponse, 8), CompletionRequest: CompletionRequest{Options: api.Options{NumPredict: 2}}}
+	select {
+	case r.Requests <- req:
+	case <-ctx.Done():
+		t.Fatal("scheduler did not accept request")
+	}
+	select {
+	case <-m.entered:
+	case <-ctx.Done():
+		t.Fatal("request did not reach a forward")
+	}
+
+	// Mid-round the worker cannot serve a refresh, however old the reading is.
+	status.mu.Lock()
+	status.refreshedAt = time.Now().Add(-time.Minute)
+	want := status.memory
+	status.mu.Unlock()
+	if got := status.Memory(); got != want {
+		t.Fatalf("memory during a round = %d, want the last reading %d", got, want)
+	}
+	if got := refreshes.Load(); got != 0 {
+		t.Fatalf("refreshes during a round = %d, want 0", got)
+	}
+
+	m.resume()
+	for response := range req.Responses {
+		if response.Error != nil {
+			t.Fatal(response.Error)
+		}
+	}
+	// The worker is serial, so this runs after the round that closed the
+	// stream. A read at another moment can differ by a few transient bytes
+	// (4 were seen), so compare with slack.
+	now, err := mlxthread.Call(ctx, worker, func() (uint64, error) {
+		return uint64(mlx.ActiveMemory() + mlx.CacheMemory()), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, at := status.snapshot()
+	const slack = 64 << 10
+	if got+slack < now || now+slack < got || time.Since(at) > time.Minute/2 {
+		t.Fatalf("reading after the last round = %d at %v, want about %d just now", got, at, now)
+	}
+	if memory := status.Memory(); memory != got || refreshes.Load() != 0 {
+		t.Fatalf("memory after the last round = %d with %d refreshes, want %d with none", memory, refreshes.Load(), got)
+	}
+
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("scheduler exit = %v", err)
 	}
 }
 

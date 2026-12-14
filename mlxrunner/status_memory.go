@@ -9,6 +9,11 @@ import (
 
 const statusMemoryRefreshWait = 50 * time.Millisecond
 
+// statusMemoryFresh is how long a reading answers health checks without a
+// refresh. It covers the gaps between scheduler rounds, where a refresh would
+// queue behind the next round and hold its request for statusMemoryRefreshWait.
+const statusMemoryFresh = time.Second
+
 type statusMemoryRefreshFunc func() (uint64, error)
 
 // statusMemoryCache keeps health checks from depending synchronously on the
@@ -21,6 +26,7 @@ type statusMemoryCache struct {
 	mu          sync.Mutex
 	memory      uint64
 	refreshedAt time.Time
+	inRound     bool // a scheduler round holds the MLX worker
 	inFlight    chan struct{}
 }
 
@@ -35,6 +41,9 @@ func newStatusMemoryCache(ctx context.Context, memory uint64, refreshedAt time.T
 }
 
 func (c *statusMemoryCache) Memory() uint64 {
+	if memory, ok := c.current(); ok {
+		return memory
+	}
 	done := c.startRefresh()
 	if c.wait <= 0 {
 		<-done
@@ -100,6 +109,30 @@ func (c *statusMemoryCache) startRefresh() chan struct{} {
 	}()
 
 	return refreshDone
+}
+
+// roundStarted and roundFinished bracket a scheduler round on the MLX worker.
+// Health checks that arrive in between answer from the previous round's reading.
+func (c *statusMemoryCache) roundStarted() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.inRound = true
+}
+
+func (c *statusMemoryCache) roundFinished(memory uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.memory = memory
+	c.refreshedAt = time.Now()
+	c.inRound = false
+}
+
+// current returns the reading and whether it answers without a refresh.
+func (c *statusMemoryCache) current() (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fresh := !c.refreshedAt.IsZero() && time.Since(c.refreshedAt) < statusMemoryFresh
+	return c.memory, c.inRound || fresh
 }
 
 func (c *statusMemoryCache) snapshot() (uint64, time.Time) {

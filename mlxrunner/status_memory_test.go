@@ -244,3 +244,36 @@ func waitForInflightRefresh(t *testing.T, cache *statusMemoryCache) {
 		}
 	}
 }
+
+func TestStatusMemoryCacheAnswersRoundReadingWithoutRefresh(t *testing.T) {
+	var calls atomic.Int32
+	cache := newStatusMemoryCache(context.Background(), 7, time.Now().Add(-time.Minute), 50*time.Millisecond, func() (uint64, error) {
+		calls.Add(1)
+		return 42, nil
+	})
+	memory := func(want uint64, wantCalls int32) {
+		t.Helper()
+		if got := cache.Memory(); got != want {
+			t.Fatalf("got memory %d, want %d", got, want)
+		}
+		if got := calls.Load(); got != wantCalls {
+			t.Fatalf("refresh calls = %d, want %d", got, wantCalls)
+		}
+	}
+
+	// A round holds the worker, so a refresh could not run: even a reading
+	// older than statusMemoryFresh answers.
+	cache.roundStarted()
+	memory(7, 0)
+
+	// Between rounds the reading the last one recorded is still fresh.
+	cache.roundFinished(9)
+	memory(9, 0)
+
+	// Once the scheduler has been idle for a while, the worker is free to
+	// serve a refresh.
+	cache.mu.Lock()
+	cache.refreshedAt = time.Now().Add(-time.Minute)
+	cache.mu.Unlock()
+	memory(42, 1)
+}

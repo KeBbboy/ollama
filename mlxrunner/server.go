@@ -110,7 +110,7 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 	if err != nil {
 		return err
 	}
-	memoryCache := newStatusMemoryCache(
+	runner.statusMemory = newStatusMemoryCache(
 		runnerCtx,
 		initialMemory,
 		time.Now(),
@@ -127,7 +127,7 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 			Status:        0,
 			Progress:      100,
 			ContextLength: runner.contextLength,
-			Memory:        memoryCache.Memory(),
+			Memory:        runner.statusMemory.Memory(),
 		}
 		if em, ok := runner.Model.(interface{ EmbeddingDimensions() []int }); ok {
 			resp.EmbeddingDimensions = em.EmbeddingDimensions()

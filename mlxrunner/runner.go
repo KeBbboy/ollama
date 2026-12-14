@@ -111,6 +111,7 @@ type Runner struct {
 	weights          *mlx.Scope
 	Tokenizer        *tokenizer.Tokenizer
 	Requests         chan queuedRequest
+	statusMemory     *statusMemoryCache
 	Sampler          *sample.Sampler
 	cache            *prefixCache
 	contextLength    int
